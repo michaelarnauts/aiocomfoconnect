@@ -115,6 +115,7 @@ class Bridge:
 
         self._nodes: Dict[int, Node] = {}
         self._ventilation_node_found: Optional[asyncio.Event] = None
+        self._ventilation_node_lost = asyncio.Event()
         self.__node_callback_fn: Optional[Callable[[Node], None]] = None
 
         self.__sensor_callback_fn: Optional[Callable[[int, int], None]] = None
@@ -188,6 +189,7 @@ class Bridge:
         # The bridge announces its nodes at the start of every session, so forget what we knew.
         self._nodes = {}
         self._ventilation_node_found = asyncio.Event()
+        self._ventilation_node_lost.clear()
 
         # Start background task to read messages
         self._read_task = asyncio.create_task(self._read_messages())
@@ -261,16 +263,23 @@ class Bridge:
     def _process_node_notification(self, msg: ProtobufMessage):
         """Keep track of the nodes that are available on the ComfoNet bus."""
         node = Node(node_id=msg.nodeId, product_id=msg.productId, zone_id=msg.zoneId, mode=msg.mode)
+        previous_node = self._nodes.get(node.node_id)
+        was_ventilation_unit = node.is_ventilation_unit or (previous_node is not None and previous_node.is_ventilation_unit)
 
         if node.is_offline:
             _LOGGER.debug("Node %s went offline", node.node_id)
             self._nodes.pop(node.node_id, None)
+            if was_ventilation_unit and self.ventilation_node_id is None:
+                if self._ventilation_node_found is not None:
+                    self._ventilation_node_found.clear()
+                self._ventilation_node_lost.set()
         else:
             _LOGGER.debug("Discovered node %s with product id %s in zone %s", node.node_id, node.product_id, node.zone_id)
             self._nodes[node.node_id] = node
 
             if node.is_ventilation_unit and self._ventilation_node_found is not None:
                 self._ventilation_node_found.set()
+                self._ventilation_node_lost.clear()
 
         if self.__node_callback_fn:
             self.__node_callback_fn(node)
