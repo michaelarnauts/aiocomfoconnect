@@ -425,7 +425,6 @@ class ComfoConnect(Bridge):
                     await self.cmd_time_request()
                 except ComfoConnectError:
                     self.stats["last_heartbeat_ok"] = time.time()
-                    pass  # The bridge answered.
                 except (AioComfoConnectTimeout, AioComfoConnectNotConnected):
                     _LOGGER.warning("The bridge did not answer the heartbeat")
                     return

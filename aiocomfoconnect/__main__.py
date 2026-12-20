@@ -39,7 +39,13 @@ SCHEDULE_SUBUNITS = {
     9: "ComfoHood",
     10: "Postheater",
 }
-SCHEDULE_DAYS = {0: "every day", **{day: name for day, name in enumerate(("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"), 1)}, 8: "weekdays", 9: "weekend", 10: "none"}
+SCHEDULE_DAYS = {
+    0: "every day",
+    **dict(enumerate(("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"), 1)),
+    8: "weekdays",
+    9: "weekend",
+    10: "none",
+}
 
 
 class CliError(Exception):
