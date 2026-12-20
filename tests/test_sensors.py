@@ -26,6 +26,81 @@ def test_sensor_names_are_unique():
     assert len(names) == len(set(names))
 
 
+@pytest.mark.parametrize(
+    "sensor_id,pdo_type",
+    [
+        (17, PdoType.TYPE_CN_BOOL),
+        (96, PdoType.TYPE_CN_BOOL),
+        (97, PdoType.TYPE_CN_UINT16),
+        (98, PdoType.TYPE_CN_UINT16),
+        (115, PdoType.TYPE_CN_BOOL),
+        (116, PdoType.TYPE_CN_BOOL),
+        (222, PdoType.TYPE_CN_BOOL),
+        (256, PdoType.TYPE_CN_UINT8),
+        (257, PdoType.TYPE_CN_UINT8),
+        (273, PdoType.TYPE_CN_INT16),
+        (289, PdoType.TYPE_CN_UINT8),
+        (305, PdoType.TYPE_CN_UINT16),
+        (306, PdoType.TYPE_CN_UINT16),
+        (34, PdoType.TYPE_CN_UINT8),
+        (35, PdoType.TYPE_CN_UINT8),
+        (36, PdoType.TYPE_CN_UINT8),
+        (38, PdoType.TYPE_CN_UINT8),
+        (39, PdoType.TYPE_CN_UINT8),
+        (40, PdoType.TYPE_CN_UINT8),
+        (41, PdoType.TYPE_CN_UINT8),
+        (42, PdoType.TYPE_CN_UINT8),
+        (50, PdoType.TYPE_CN_UINT8),
+        (51, PdoType.TYPE_CN_UINT8),
+        (52, PdoType.TYPE_CN_UINT8),
+        (57, PdoType.TYPE_CN_UINT8),
+        (58, PdoType.TYPE_CN_UINT8),
+        (68, PdoType.TYPE_CN_UINT8),
+        (69, PdoType.TYPE_CN_UINT8),
+        (72, PdoType.TYPE_CN_UINT8),
+        (73, PdoType.TYPE_CN_UINT8),
+        (74, PdoType.TYPE_CN_UINT8),
+        (83, PdoType.TYPE_CN_UINT32),
+        (84, PdoType.TYPE_CN_UINT32),
+        (88, PdoType.TYPE_CN_UINT32),
+        (89, PdoType.TYPE_CN_UINT32),
+        (90, PdoType.TYPE_CN_UINT32),
+        (322, PdoType.TYPE_CN_UINT16),
+        (323, PdoType.TYPE_CN_UINT16),
+        (324, PdoType.TYPE_CN_UINT16),
+        (326, PdoType.TYPE_CN_UINT16),
+        (327, PdoType.TYPE_CN_UINT16),
+        (328, PdoType.TYPE_CN_UINT16),
+        (329, PdoType.TYPE_CN_UINT16),
+        (330, PdoType.TYPE_CN_UINT16),
+        (339, PdoType.TYPE_CN_UINT32),
+        (340, PdoType.TYPE_CN_UINT32),
+        (344, PdoType.TYPE_CN_UINT32),
+        (345, PdoType.TYPE_CN_UINT32),
+        (346, PdoType.TYPE_CN_UINT32),
+    ],
+)
+def test_additional_q350_sensor_definitions(sensor_id, pdo_type):
+    """Additional Q350 readings use the documented PDO types."""
+    assert SENSORS[sensor_id].type == pdo_type
+
+
+def test_room_temperature_sensor_unavailable_sentinel():
+    """The room-temperature sentinel indicates that no T10 sensor is installed."""
+    sensor = SENSORS[273]
+    assert sensor.value_fn(-100) is None
+    assert sensor.value_fn(215) == 21.5
+
+
+@pytest.mark.parametrize("sensor_id", [83, 84, 88, 89, 90])
+def test_schedule_remaining_time_sentinel(sensor_id):
+    """A schedule timer with no end is exposed as unavailable, not a huge duration."""
+    sensor = SENSORS[sensor_id]
+    assert sensor.unit == "s"
+    assert sensor.value_fn(0xFFFFFFFF) is None
+    assert sensor.value_fn(15) == 15
+
+
 def test_bool_sensors_return_a_bool():
     """A BOOL sensor returns True or False."""
     assert all(sensor.value_fn(1) is True for sensor in SENSORS.values() if sensor.type == PdoType.TYPE_CN_BOOL)

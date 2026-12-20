@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
 import struct
 import time
 from dataclasses import dataclass
@@ -47,6 +48,7 @@ from aiocomfoconnect.exceptions import (
     ComfoConnectOtherSession,
     ComfoConnectRmiError,
     NodeNotFoundException,
+    VentilationUnitNotFoundException,
 )
 from aiocomfoconnect.properties import (
     PROPERTY_ARTICLE,
@@ -68,11 +70,17 @@ _LOGGER = logging.getLogger(__name__)
 # How long the reconnect loop waits before it connects again after the connection was lost, and after a failed attempt.
 RECONNECT_DELAY = 1
 RECONNECT_RETRY_DELAY = 5
+RECONNECT_MAX_RETRY_DELAY = 300
+RECONNECT_RETRY_JITTER = 0.2
 # How long it waits when the bridge closed our session, or when another app has the only session that old firmware
 # allows. We never take the session over, so this is how often we check whether the other app is gone.
 RECONNECT_SESSION_CLOSED_DELAY = 60
+# Retry a timed-out sensor subscription once after the new session is established.
+SENSOR_RESUBSCRIBE_RETRY_DELAY = 1
 # How many seconds the connection may be idle before we check that the bridge still answers.
 HEARTBEAT_INTERVAL = 30
+SENSOR_PLACEHOLDER_DELAY = 1
+SENSOR_PLACEHOLDER_EXPIRY = 5
 
 # The settings of the speed, bypass and temperature profile timers. The index is the value of the timer.
 SPEEDS = (VentilationSpeed.AWAY, VentilationSpeed.LOW, VentilationSpeed.MEDIUM, VentilationSpeed.HIGH)
@@ -112,6 +120,14 @@ def _property_value(prop: Property, value: Any) -> Any:
     return prop.options[value]
 
 
+def _reconnect_retry_delay(attempt: int) -> float:
+    """Return an exponentially increasing retry delay, capped and jittered."""
+    delay = min(RECONNECT_RETRY_DELAY * 2**attempt, RECONNECT_MAX_RETRY_DELAY)
+    lower = delay * (1 - RECONNECT_RETRY_JITTER)
+    upper = min(delay * (1 + RECONNECT_RETRY_JITTER), RECONNECT_MAX_RETRY_DELAY)
+    return random.uniform(lower, upper)
+
+
 @dataclass
 class NodeInfo:
     """What a node tells about itself. A property that the node doesn't have is None, e.g. the model of the bridge."""
@@ -133,6 +149,19 @@ class TimerEntry:
     delay: int  # Seconds before the timer starts.
     duration: int  # Seconds the timer runs, -1 is until it is cancelled.
     remaining: int  # Seconds left, -1 is until it is cancelled.
+    value: int
+
+
+@dataclass
+class WeeklyScheduleEntry:
+    """One entry in a ventilation unit's weekly schedule."""
+
+    enabled: bool
+    day: int
+    hour: int
+    minute: int
+    duration: int
+    remaining: int
     value: int
 
 
@@ -177,12 +206,28 @@ class ComfoConnect(Bridge):
         self._connection_state = ConnectionState.DISCONNECTED
         self._sensors: Dict[int, Sensor] = {}
         self._sensors_values: Dict[int, Any] = {}
+        self._sensor_subscription_errors: Dict[int, str] = {}
         self._sensor_holds: Dict[int, asyncio.Handle] = {}
+        # A few LAN C versions send an all-zero placeholder as the first update after a subscription.
+        self._placeholder_expected: Dict[int, float] = {}
+        self._placeholder_handles: Dict[int, asyncio.Handle] = {}
         # The subscriptions that register_sensor is waiting for, done when the bridge answered.
         self._sensor_subscriptions: Dict[int, asyncio.Future] = {}
 
         self._reconnect_task: Optional[asyncio.Task] = None
         self._connect_lock = asyncio.Lock()
+        self.sensors_ready = False
+        self.last_sensor_data: Optional[float] = None
+        self.stats = {
+            "connection_losses": 0,
+            "session_renewals": 0,
+            "request_timeouts": 0,
+            "unsupported_sensors": 0,
+            "last_connection_loss": None,
+            "last_session_renewal": None,
+            "last_timeout": None,
+            "last_heartbeat_ok": None,
+        }
 
     def _hold_sensor(self, sensor_id: int):
         """Hold a sensor, so we don't emit the invalid values that the bridge sends when we subscribe to it."""
@@ -203,6 +248,10 @@ class ComfoConnect(Bridge):
         _LOGGER.debug("Unholding sensor %s", sensor_id)
         self._sensor_holds.pop(sensor_id, None)
 
+        # A zero placeholder has its own shorter fallback timer.
+        if sensor_id in self._placeholder_handles:
+            return
+
         # Emit the current cached value of the sensor, by now, it should have received a correct update.
         if self._sensors_values.get(sensor_id) is not None:
             self._sensor_callback(sensor_id, self._sensors_values.get(sensor_id))
@@ -212,6 +261,20 @@ class ComfoConnect(Bridge):
         for handle in self._sensor_holds.values():
             handle.cancel()
         self._sensor_holds.clear()
+        self._placeholder_expected.clear()
+        for handle in self._placeholder_handles.values():
+            handle.cancel()
+        self._placeholder_handles.clear()
+
+    def _release_placeholder(self, sensor_id: int):
+        """Forward a held zero when no real value followed it promptly."""
+        self._placeholder_handles.pop(sensor_id, None)
+        self._placeholder_expected.pop(sensor_id, None)
+        hold = self._sensor_holds.pop(sensor_id, None)
+        if hold is not None:
+            hold.cancel()
+        if sensor_id in self._sensors and self._sensor_callback_fn is not None:
+            self._sensor_callback(sensor_id, self._sensors_values.get(sensor_id, 0))
 
     async def connect(self, uuid: str):
         """Connect to the bridge and start a session. Once connected, reconnect automatically when the connection is lost.
@@ -260,13 +323,29 @@ class ComfoConnect(Bridge):
         # Register the sensors again (in case we lost the connection). Iterate over a copy, since
         # register_sensor can be called while we wait. A sensor that fails shouldn't block the session.
         for sensor in list(self._sensors.values()):
-            try:
-                await self.cmd_rpdo_request(sensor.id, sensor.type)
-            except ComfoConnectNotAllowed:
-                # A resumed session can still have the sensor, see register_sensor.
-                _LOGGER.debug("The bridge refused the subscription to sensor %s (%s), keeping it", sensor.id, sensor.name)
-            except (ComfoConnectError, AioComfoConnectTimeout) as exc:
-                _LOGGER.warning("Failed to subscribe to sensor %s (%s): %r", sensor.id, sensor.name, exc)
+            for attempt in range(2):
+                try:
+                    if self.sensor_delay:
+                        self._placeholder_expected[sensor.id] = time.time()
+                    await self.cmd_rpdo_request(sensor.id, sensor.type)
+                except ComfoConnectNotAllowed:
+                    # A resumed session can still have the sensor, see register_sensor.
+                    _LOGGER.debug("The bridge refused the subscription to sensor %s (%s), keeping it", sensor.id, sensor.name)
+                    self._sensor_subscription_errors.pop(sensor.id, None)
+                    break
+                except (ComfoConnectError, AioComfoConnectTimeout) as exc:
+                    if isinstance(exc, AioComfoConnectTimeout) and attempt == 0:
+                        _LOGGER.warning("Subscription to sensor %s (%s) timed out; retrying once", sensor.id, sensor.name)
+                        await asyncio.sleep(SENSOR_RESUBSCRIBE_RETRY_DELAY)
+                        continue
+
+                    self._sensor_subscription_errors[sensor.id] = str(exc)
+                    _LOGGER.warning("Failed to subscribe to sensor %s (%s): %r", sensor.id, sensor.name, exc)
+                    break
+                else:
+                    self._sensor_subscription_errors.pop(sensor.id, None)
+                    break
+        self.sensors_ready = True
 
     async def _reconnect_loop(self, uuid: str):
         """Start a new session every time the connection is lost, until disconnect() cancels us."""
@@ -274,8 +353,12 @@ class ComfoConnect(Bridge):
             while True:
                 await self._wait_for_disconnect()
                 _LOGGER.info("Disconnected from bridge, reconnecting...")
+                self.stats["connection_losses"] += 1
+                self.stats["last_connection_loss"] = time.time()
+                self.sensors_ready = False
                 self._set_connection_state(ConnectionState.DISCONNECTED)
                 delay = RECONNECT_DELAY
+                retry_attempt = 0
                 read_task = self._read_task
                 if read_task.done() and not read_task.cancelled() and isinstance(read_task.exception(), AioComfoConnectSessionClosed):
                     _LOGGER.info("The bridge closed our session. Reconnecting in %s seconds...", RECONNECT_SESSION_CLOSED_DELAY)
@@ -296,8 +379,9 @@ class ComfoConnect(Bridge):
                         _LOGGER.info("Another app has the session. Retrying in %s seconds...", RECONNECT_SESSION_CLOSED_DELAY)
                         delay = RECONNECT_SESSION_CLOSED_DELAY
                     except Exception as exc:  # pylint: disable=broad-exception-caught
-                        _LOGGER.warning("Could not reconnect: %r. Retrying in %s seconds...", exc, RECONNECT_RETRY_DELAY)
-                        delay = RECONNECT_RETRY_DELAY
+                        delay = _reconnect_retry_delay(retry_attempt)
+                        retry_attempt += 1
+                        _LOGGER.warning("Could not reconnect: %r. Retrying in %.1f seconds...", exc, delay)
         finally:
             await super().disconnect()
             _LOGGER.info("Reconnect loop stopped")
@@ -310,20 +394,46 @@ class ComfoConnect(Bridge):
         bridge that stopped answering doesn't send anything.
         """
         # The read task ends when the connection is lost. It has already logged why.
-        while not self._read_task.done():
-            idle = time.monotonic() - min(self._last_sent, self._last_received)
-            if self.heartbeat_interval is None or idle < self.heartbeat_interval:
-                timeout = None if self.heartbeat_interval is None else self.heartbeat_interval - idle
-                await asyncio.wait([self._read_task], timeout=timeout)
-                continue
+        node_lost_task = asyncio.create_task(self._ventilation_node_lost.wait())
+        try:
+            while not self._read_task.done():
+                if node_lost_task.done():
+                    self._ventilation_node_lost.clear()
+                    node_lost_task = asyncio.create_task(self._ventilation_node_lost.wait())
+                    if self.ventilation_node_id is not None:
+                        continue
 
-            try:
-                await self.cmd_time_request()
-            except ComfoConnectError:
-                pass  # The bridge answered.
-            except (AioComfoConnectTimeout, AioComfoConnectNotConnected):
-                _LOGGER.warning("The bridge did not answer the heartbeat")
-                return
+                    _LOGGER.warning("The ventilation unit went offline; requesting node discovery")
+                    try:
+                        await self.cmd_node_request()
+                        await self.wait_for_ventilation_node()
+                    except VentilationUnitNotFoundException:
+                        _LOGGER.warning("The ventilation unit was not rediscovered; reconnecting")
+                        return
+                    except (ComfoConnectError, AioComfoConnectTimeout, AioComfoConnectNotConnected):
+                        _LOGGER.warning("Could not rediscover the ventilation unit; reconnecting")
+                        return
+                    continue
+
+                idle = time.monotonic() - min(self._last_sent, self._last_received)
+                if self.heartbeat_interval is None or idle < self.heartbeat_interval:
+                    timeout = None if self.heartbeat_interval is None else self.heartbeat_interval - idle
+                    await asyncio.wait([self._read_task, node_lost_task], timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+                    continue
+
+                try:
+                    await self.cmd_time_request()
+                except ComfoConnectError:
+                    self.stats["last_heartbeat_ok"] = time.time()
+                except (AioComfoConnectTimeout, AioComfoConnectNotConnected):
+                    _LOGGER.warning("The bridge did not answer the heartbeat")
+                    return
+                else:
+                    self.stats["last_heartbeat_ok"] = time.time()
+        finally:
+            if not node_lost_task.done():
+                node_lost_task.cancel()
+                await asyncio.wait([node_lost_task])
 
     @property
     def sensor_values(self) -> Dict[int, Any]:
@@ -335,6 +445,25 @@ class ComfoConnect(Bridge):
         return {
             sensor_id: None if self._sensors_values.get(sensor_id) is None else _sensor_value(sensor, self._sensors_values[sensor_id])
             for sensor_id, sensor in self._sensors.items()
+        }
+
+    @property
+    def sensor_subscription_errors(self) -> Dict[int, str]:
+        """Return the latest errors for sensors that could not be restored after reconnecting."""
+        return self._sensor_subscription_errors.copy()
+
+    @property
+    def diagnostics(self) -> Dict[str, Any]:
+        """Return a snapshot of connection health and sensor activity."""
+        age = None if self.last_sensor_data is None else max(0, time.time() - self.last_sensor_data)
+        return {
+            **self.stats,
+            "connected": self.is_connected(),
+            "connection_state": self.connection_state,
+            "sensors_registered": len(self._sensors),
+            "sensors_ready": self.sensors_ready,
+            "last_sensor_data": self.last_sensor_data,
+            "sensor_data_age": age,
         }
 
     @property
@@ -377,10 +506,16 @@ class ComfoConnect(Bridge):
         """
         try:
             return await super()._send(request, request_type, params, reply, timeout)
+        except AioComfoConnectTimeout:
+            self.stats["request_timeouts"] += 1
+            self.stats["last_timeout"] = time.time()
+            raise
         except (ComfoConnectNotAllowed, ComfoConnectOtherSession) as exc:
             if isinstance(exc, ComfoConnectNotAllowed) and request_type == zehnder_pb2.GatewayOperation.CnRpdoRequestType:  # pylint: disable=no-member
                 raise
             if self._connection_state == ConnectionState.CONNECTED and self._writer is not None:
+                self.stats["session_renewals"] += 1
+                self.stats["last_session_renewal"] = time.time()
                 _LOGGER.warning("The bridge dropped our session, reconnecting")
                 self._writer.close()
             raise
@@ -428,6 +563,8 @@ class ComfoConnect(Bridge):
         # Sensors that are registered after we connected get their invalid values from the bridge now, so
         # they need their own hold. The hold that was started when we connected has probably expired already.
         self._hold_sensor(sensor.id)
+        if self.sensor_delay:
+            self._placeholder_expected[sensor.id] = time.time()
 
         subscription = self._sensor_subscriptions[sensor.id] = asyncio.get_running_loop().create_future()
         try:
@@ -436,11 +573,17 @@ class ComfoConnect(Bridge):
             # The session already has this sensor, e.g. a resumed session that kept the subscriptions of the previous one,
             # and the bridge keeps sending its values. When the session is gone instead, the next session subscribes again.
             _LOGGER.debug("The bridge refused the subscription to sensor %s (%s), keeping it", sensor.id, sensor.name)
-        except BaseException:
+        except BaseException as exc:
+            if isinstance(exc, ComfoConnectRmiError):
+                self.stats["unsupported_sensors"] += 1
             # Only keep the sensor when the bridge accepted the subscription, so we don't retry it on every reconnect.
             handle = self._sensor_holds.pop(sensor.id, None)
             if handle is not None:
                 handle.cancel()
+            self._placeholder_expected.pop(sensor.id, None)
+            placeholder = self._placeholder_handles.pop(sensor.id, None)
+            if placeholder is not None:
+                placeholder.cancel()
             self._sensors.pop(sensor.id, None)
             self._sensors_values.pop(sensor.id, None)
             raise
@@ -454,9 +597,14 @@ class ComfoConnect(Bridge):
         handle = self._sensor_holds.pop(sensor.id, None)
         if handle is not None:
             handle.cancel()
+        self._placeholder_expected.pop(sensor.id, None)
+        handle = self._placeholder_handles.pop(sensor.id, None)
+        if handle is not None:
+            handle.cancel()
 
         self._sensors.pop(sensor.id, None)
         self._sensors_values.pop(sensor.id, None)
+        self._sensor_subscription_errors.pop(sensor.id, None)
 
         await self.cmd_rpdo_request(sensor.id, sensor.type, timeout=0)
 
@@ -590,6 +738,7 @@ class ComfoConnect(Bridge):
 
     def _sensor_callback(self, sensor_id, sensor_value):
         """Callback function for sensor updates."""
+        self.last_sensor_data = time.time()
         sensor = self._sensors.get(sensor_id)
         if sensor is None:
             # After a quick reconnect, the bridge can still push the sensors of our previous session before we subscribe again.
@@ -598,14 +747,46 @@ class ComfoConnect(Bridge):
 
         self._sensors_values[sensor_id] = sensor_value
 
+        # A follow-up notification means the held zero was only a placeholder.
+        # Forward this update immediately, including when it is itself zero.
+        placeholder = self._placeholder_handles.pop(sensor_id, None)
+        if placeholder is not None:
+            placeholder.cancel()
+            hold = self._sensor_holds.pop(sensor_id, None)
+            if hold is not None:
+                hold.cancel()
+            if self._sensor_callback_fn is not None:
+                self._sensor_callback_fn(sensor, _sensor_value(sensor, sensor_value))
+            return
+
+        expected = self._placeholder_expected.pop(sensor_id, None)
+        if expected is not None:
+            if time.time() - expected <= SENSOR_PLACEHOLDER_EXPIRY and not sensor_value:
+                delay = min(SENSOR_PLACEHOLDER_DELAY, max(0, self.sensor_delay))
+                self._placeholder_handles[sensor_id] = asyncio.get_running_loop().call_later(delay, self._release_placeholder, sensor_id)
+                return
+            hold = self._sensor_holds.pop(sensor_id, None)
+            if hold is not None:
+                hold.cancel()
+            if self._sensor_callback_fn is not None:
+                self._sensor_callback_fn(sensor, _sensor_value(sensor, sensor_value))
+            return
+
         # The bridge sends invalid (zero) values right after we subscribe to a sensor, so we hold them back.
         # A non-zero value is a real value, so we can release the hold and emit it right away.
         if sensor_id in self._sensor_holds:
             if not sensor_value:
+                # The first zero can be a LAN C placeholder. Keep it briefly, but
+                # preserve a genuine zero if no replacement arrives.
+                if sensor_id not in self._placeholder_handles:
+                    self._placeholder_handles[sensor_id] = asyncio.get_running_loop().call_later(1.0, self._release_placeholder, sensor_id)
                 return
 
             _LOGGER.debug("Got a valid value for sensor %s, releasing the hold", sensor_id)
             self._sensor_holds.pop(sensor_id).cancel()
+            handle = self._placeholder_handles.pop(sensor_id, None)
+            if handle is not None:
+                handle.cancel()
 
         if self._sensor_callback_fn is not None:
             self._sensor_callback_fn(sensor, _sensor_value(sensor, sensor_value))
@@ -636,6 +817,26 @@ class ComfoConnect(Bridge):
         active, delay, duration, remaining, value = struct.unpack_from("<BiiiB", result.message)
 
         return TimerEntry(active == 1, delay, duration, remaining, value)
+
+    async def get_schedule_entry(self, subunit: int, entry: int) -> WeeklyScheduleEntry:
+        """Read one of the ten weekly schedule entries for a schedule subunit."""
+        if not 0 <= entry <= 9:
+            raise ValueError("Schedule entry must be between 0 and 9")
+        result = await self.cmd_rmi_request(bytes([0x80, UNIT_SCHEDULE, subunit, entry]))
+        if len(result.message) != 13:
+            raise ValueError(f"Unexpected schedule entry response length: {len(result.message)}")
+        enabled, day, hour, minute, duration, remaining, value = struct.unpack("<BBBBiiB", result.message)
+        return WeeklyScheduleEntry(enabled == 1, day, hour, minute, duration, remaining, value)
+
+    async def get_week_schedule(self, subunit: int) -> List[WeeklyScheduleEntry]:
+        """Read the ten entries in a weekly schedule subunit."""
+        result = await self.cmd_rmi_request(bytes([0x86, UNIT_SCHEDULE, subunit]))
+        if len(result.message) != 130:
+            raise ValueError(f"Unexpected weekly schedule response length: {len(result.message)}")
+        return [
+            WeeklyScheduleEntry(enabled == 1, day, hour, minute, duration, remaining, value)
+            for enabled, day, hour, minute, duration, remaining, value in struct.iter_unpack("<BBBBiiB", result.message)
+        ]
 
     async def set_timer(self, subunit: int, timer: int, value: int, duration: int = -1):
         """Start a timer of the SCHEDULE unit, that sets the value for the duration in seconds (-1 is until it is cancelled)."""

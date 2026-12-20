@@ -19,6 +19,7 @@ from aiocomfoconnect.exceptions import (
     ComfoConnectRmiError,
     VentilationUnitNotFoundException,
 )
+from aiocomfoconnect.protobuf import zehnder_pb2
 from tests.conftest import create_sensor
 from tests.fake_bridge import BRIDGE_UUID, GO, LOCAL_UUID
 
@@ -44,6 +45,19 @@ async def roundtrip_raw(fake_bridge):  # pylint: disable=unused-argument
 async def roundtrip(client):
     """Wait until the client has processed everything the fake bridge sent before."""
     await client.cmd_time_request()
+
+
+def test_reconnect_retry_delay_exponentially_increases_and_caps(monkeypatch):
+    """Reconnect retries grow exponentially, add jitter, and never exceed the configured cap."""
+    monkeypatch.setattr(comfoconnect_module, "RECONNECT_RETRY_DELAY", 5)
+    monkeypatch.setattr(comfoconnect_module, "RECONNECT_MAX_RETRY_DELAY", 30)
+    monkeypatch.setattr(comfoconnect_module, "RECONNECT_RETRY_JITTER", 0.2)
+    monkeypatch.setattr(comfoconnect_module.random, "uniform", lambda *bounds: bounds[1])
+
+    assert comfoconnect_module._reconnect_retry_delay(0) == 6
+    assert comfoconnect_module._reconnect_retry_delay(1) == 12
+    assert comfoconnect_module._reconnect_retry_delay(2) == 24
+    assert comfoconnect_module._reconnect_retry_delay(3) == 30
 
 
 class TestConnect:
@@ -233,6 +247,41 @@ class TestReconnect:
         fake_bridge.rmi_responses[GET_SPEED] = bytes.fromhex("0100000000ffffffffffffffff01")
         assert await client.get_speed() == "low"
 
+    @pytest.mark.parametrize(
+        ("product_id", "mode"),
+        [
+            (ProductId.COMFOAIRQ, zehnder_pb2.CnNodeNotification.NODE_OFFLINE),
+            (0, zehnder_pb2.CnNodeNotification.NODE_LEGACY),
+        ],
+    )
+    async def test_ventilation_node_offline_is_rediscovered(self, fake_bridge, make_client, product_id, mode):
+        """A lost ventilation node is rediscovered without reconnecting when it returns."""
+        client = make_client()
+        await client.connect(LOCAL_UUID)
+
+        fake_bridge.send_node(1, product_id, mode=mode)
+
+        await fake_bridge.wait_for(lambda: len(fake_bridge.received(GO.CnNodeRequestType)) == 2)
+        await fake_bridge.wait_for(lambda: client.ventilation_node_id == 1)
+
+        assert fake_bridge.connections == 1
+        assert client.connection_state == ConnectionState.CONNECTED
+
+    async def test_reconnects_when_ventilation_node_cannot_be_rediscovered(self, fake_bridge, make_client):
+        """A persistently missing ventilation node causes a reconnect attempt."""
+        client = make_client()
+        await client.connect(LOCAL_UUID)
+        fake_bridge.nodes = []
+
+        fake_bridge.send_node(1, ProductId.COMFOAIRQ, mode=zehnder_pb2.CnNodeNotification.NODE_OFFLINE)
+        await fake_bridge.wait_for(lambda: len(fake_bridge.received(GO.CnNodeRequestType)) == 2)
+        await fake_bridge.wait_for(lambda: fake_bridge.connections >= 2)
+        await fake_bridge.wait_for(lambda: fake_bridge.received(GO.CnNodeRequestType, 2))
+
+        fake_bridge.nodes = [(1, ProductId.COMFOAIRQ, 1), (48, ProductId.ZEHNDERGATEWAY, 255)]
+        await fake_bridge.wait_for(lambda: client.connection_state == ConnectionState.CONNECTED)
+        assert client.ventilation_node_id == 1
+
     async def test_commands_wait_for_session(self, fake_bridge, make_client):
         """While a reconnect is busy, a command fails as not connected, also when the new connection is already open."""
         fake_bridge.rmi_responses[GET_SPEED] = bytes.fromhex("0100000000ffffffffffffffff01")
@@ -372,6 +421,34 @@ class TestReconnect:
         await fake_bridge.wait_for(lambda: len(fake_bridge.received(GO.CnRpdoRequestType, 2)) == 2)
 
         assert [(msg.pdid, msg.type) for msg in fake_bridge.received(GO.CnRpdoRequestType, 2)] == [(276, 1), (277, 2)]
+
+    async def test_timed_out_sensor_resubscription_retries_and_exposes_remaining_error(self, fake_bridge, make_client, monkeypatch):
+        """A timed-out resubscription is retried once and persistent failures remain observable."""
+        client = make_client()
+        await client.connect(LOCAL_UUID)
+        await client.register_sensor(create_sensor(sensor_id=276))
+        original_cmd_rpdo_request = client.cmd_rpdo_request
+        attempts = 0
+
+        async def timeout_sensor_resubscription(pdid, pdo_type=1, zone=1, timeout=None):
+            nonlocal attempts
+            if pdid == 276 and fake_bridge.connections == 2:
+                attempts += 1
+                raise AioComfoConnectTimeout("simulated subscription timeout")
+            return await original_cmd_rpdo_request(pdid, pdo_type, zone, timeout)
+
+        monkeypatch.setattr(client, "cmd_rpdo_request", timeout_sensor_resubscription)
+        fake_bridge.drop()
+        await fake_bridge.wait_for(lambda: attempts == 2)
+        await fake_bridge.wait_for(lambda: client.connection_state == ConnectionState.CONNECTED)
+
+        assert client.sensor_subscription_errors == {276: "simulated subscription timeout"}
+
+        monkeypatch.setattr(client, "cmd_rpdo_request", original_cmd_rpdo_request)
+        fake_bridge.drop()
+        await fake_bridge.wait_for(lambda: fake_bridge.received(GO.CnNodeRequestType, 3))
+        await fake_bridge.wait_for(lambda: client.connection_state == ConnectionState.CONNECTED)
+        assert client.sensor_subscription_errors == {}
 
     async def test_failing_sensor_does_not_block_session(self, fake_bridge, make_client):
         """A sensor the bridge rejects after a reconnect doesn't stop the other sensors or the session."""

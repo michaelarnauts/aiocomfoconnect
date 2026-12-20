@@ -346,6 +346,10 @@ value, like for other sensors.
 What is marked † was not exercised: the meaning of the schedule entry ids and bit sets (bases 32 and 320), and the
 values of timers and states that were not active during the test, like the standby, hood and postheater states.
 
+A read-only subscription to a ComfoAir Q350 D TR ERV running firmware R1.12.0 returned `305=32` and `306=27`;
+their mass-flow unit remains unknown. It also returned `321=1023`, `322`-`330=1`, `339=2`, `340=0`, and
+`344`-`346=0`. These are device observations, not assumed defaults.
+
 # ComfoClime sensors
 
 These pdids are only reported when a ComfoClime (productId `0x14`) is present on the ComfoNet bus. They were

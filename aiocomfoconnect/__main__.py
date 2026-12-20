@@ -13,7 +13,7 @@ from aiocomfoconnect import DEFAULT_NAME, DEFAULT_PIN, DEFAULT_UUID
 from aiocomfoconnect.comfoconnect import ComfoConnect
 from aiocomfoconnect.const import ProductId
 from aiocomfoconnect.discovery import discover_bridges
-from aiocomfoconnect.exceptions import AioComfoConnectError, BridgeNotFoundException, ComfoConnectNotAllowed
+from aiocomfoconnect.exceptions import AioComfoConnectError, BridgeNotFoundException, ComfoConnectNotAllowed, ComfoConnectRmiError
 from aiocomfoconnect.properties import Property
 from aiocomfoconnect.sensors import SENSORS
 
@@ -26,6 +26,26 @@ SENSOR_VALUE_TIMEOUT = 30
 
 # How long list-nodes waits for the nodes to be announced. The bridge announces its own node a bit after connecting.
 NODE_REQUEST_WAIT = 2
+
+SCHEDULE_SUBUNITS = {
+    1: "Fan preset",
+    2: "Bypass",
+    3: "Temperature profile",
+    4: "Standby",
+    5: "ComfoCool",
+    6: "Supply only",
+    7: "Exhaust only",
+    8: "Manual mode",
+    9: "ComfoHood",
+    10: "Postheater",
+}
+SCHEDULE_DAYS = {
+    0: "every day",
+    **dict(enumerate(("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"), 1)),
+    8: "weekdays",
+    9: "weekend",
+    10: "none",
+}
 
 
 class CliError(Exception):
@@ -172,6 +192,28 @@ async def run_show_sensor(args):
             await follow()
 
 
+async def run_show_schedule(args):
+    """Read and print weekly schedule entries without changing them."""
+    subunits = [args.subunit] if args.subunit is not None else list(SCHEDULE_SUBUNITS)
+    async with connected(args) as comfoconnect:
+        for subunit in subunits:
+            name = SCHEDULE_SUBUNITS.get(subunit, f"Schedule subunit {subunit}")
+            print(f"{name} (subunit {subunit}):")
+            try:
+                entries = await comfoconnect.get_week_schedule(subunit)
+            except ComfoConnectRmiError as exc:
+                print(f"  unavailable: {exc}")
+                continue
+
+            enabled = [(index, entry) for index, entry in enumerate(entries) if entry.enabled]
+            if not enabled:
+                print("  no enabled entries")
+                continue
+            for index, entry in enabled:
+                day = SCHEDULE_DAYS.get(entry.day, f"day {entry.day}")
+                print(f"  #{index}: {day} {entry.hour:02}:{entry.minute:02}, duration {entry.duration}s, value {entry.value}")
+
+
 async def run_get_property(args):
     """Get a property."""
     async with connected(args) as comfoconnect:
@@ -264,6 +306,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_sensor.add_argument("sensor", help="The ID of the sensor", type=int)
     p_sensor.add_argument("--follow", "-f", help="Follow", default=False, action="store_true")
     p_sensor.set_defaults(func=run_show_sensor)
+
+    p_schedule = subparsers.add_parser("show-schedule", parents=[bridge], help="read the weekly schedule")
+    p_schedule.add_argument("subunit", help="Schedule subunit (omit to read all known subunits)", type=lambda value: int(value, 0), nargs="?", default=None)
+    p_schedule.set_defaults(func=run_show_schedule)
 
     p_get_property = subparsers.add_parser("get-property", parents=[bridge], help="show a property value")
     p_get_property.add_argument("unit", help="The Unit of the property", type=int)
