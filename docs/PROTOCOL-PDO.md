@@ -102,7 +102,7 @@ all we know: the description then follows that name.
 | 209  | CN_INT16  | Running Mean Outdoor Temperature (RMOT)          | value in °C (117 -> 11.7 °C)                                                                                     |
 | 210  | CN_BOOL   | Heating Season is active                         | 0=inactive, 1=active                                                                                             |
 | 211  | CN_BOOL   | Cooling Season is active                         | 0=inactive, 1=active                                                                                             |
-| 212  | CN_UINT8  | Temperature profile target                       | value in °C (238 -> 23.8 °C)                                                                                     |
+| 212  | CN_INT16  | Temperature profile target                       | value in °C (238 -> 23.8 °C)                                                                                     |
 | 213  | CN_UINT16 | Avoided Heating: Avoided actual                  | value in Watt                                                                                                    |
 | 214  | CN_UINT16 | Avoided Heating: Avoided year-to-date            | value in kWh (477 kWh)                                                                                           |
 | 215  | CN_UINT16 | Avoided Heating: Avoided total                   | value in kWh (477 kWh)                                                                                           |
